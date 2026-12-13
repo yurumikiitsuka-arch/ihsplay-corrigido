@@ -206,7 +206,7 @@ jobs:
         uses: robinraju/release-downloader@v1.9
         with:
           repository: openlgtv/buildroot-nc4
-          latest: true
+          tag: webos-d7ed7ee
           fileName: arm-webos-linux-gnueabi_sdk-buildroot.tar.gz
           out-file-path: /tmp
       - name: Preparar webOS NDK
@@ -214,9 +214,16 @@ jobs:
         run: |
           tar xzf arm-webos-linux-gnueabi_sdk-buildroot.tar.gz
           ./arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh
+          sdk=/tmp/arm-webos-linux-gnueabi_sdk-buildroot
+          for candidate in "$sdk/usr/share/buildroot/toolchainfile.cmake" "$sdk/share/buildroot/toolchainfile.cmake"; do
+            if [[ -f "$candidate" ]]; then
+              echo "TOOLCHAIN_FILE=$candidate" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "Toolchain CMake nao encontrada" >&2
+          exit 1
       - name: Compilar IPK
-        env:
-          TOOLCHAIN_FILE: /tmp/arm-webos-linux-gnueabi_sdk-buildroot/usr/share/buildroot/toolchainfile.cmake
         run: |
           export PATH="/usr/bin:$PATH"
           bash ./tools/webos/easy_build.sh -DCMAKE_BUILD_TYPE=Release
