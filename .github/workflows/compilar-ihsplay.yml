@@ -186,8 +186,22 @@ jobs:
           out-file-path: temp
       - name: Instalar ferramentas
         run: |
+          set -euo pipefail
+          arch=$(dpkg --print-architecture)
+          echo "Arquitetura do servidor: $arch"
+          packages=()
+          for deb in ./temp/*.deb; do
+            package_arch=$(dpkg-deb -f "$deb" Architecture)
+            if [[ "$package_arch" == "$arch" || "$package_arch" == all ]]; then
+              packages+=("$deb")
+              echo "Instalar: $deb ($package_arch)"
+            else
+              echo "Ignorar: $deb ($package_arch)"
+            fi
+          done
+          test "${#packages[@]}" -gt 0
           sudo apt-get update
-          sudo apt-get install -y cmake ./temp/*.deb
+          sudo apt-get install -y cmake "${packages[@]}"
       - name: Download webOS NDK
         uses: robinraju/release-downloader@v1.9
         with:
