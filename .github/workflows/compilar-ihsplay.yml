@@ -1,0 +1,214 @@
+name: IHSplay corrigido - webOS
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-webos:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mariotaku/ihsplay
+          ref: 3b382603a1238b96a5162112180edf8c990aed34
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Aplicar correcao do PIN
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C core fetch origin refs/pull/4/head
+          git -C core checkout --detach FETCH_HEAD
+          test "$(git -C core rev-parse --short=7 HEAD)" = f68de5f
+          git -C core submodule update --init --recursive
+          cat > /tmp/ihsplay-host.patch <<'PATCH'
+          --- a/app/backend/host_manager.c
+          +++ b/app/backend/host_manager.c
+          @@ -1,4 +1,7 @@
+           #include <assert.h>
+          +#include <stdio.h>
+          +#include <stdlib.h>
+          +#include <unistd.h>
+           
+           #include "app.h"
+           #include "host_manager.h"
+          @@ -15,6 +18,10 @@
+               SDL_TimerID timer;
+               array_list_t *hosts;
+               array_list_t *listeners;
+          +    /* Keep the most recent pairing usable even if persistent storage fails. */
+          +    bool has_recent_key;
+          +    uint64_t recent_host_id;
+          +    uint8_t recent_key[32];
+           };
+           
+           typedef struct host_manager_session_error_t {
+          @@ -25,6 +32,7 @@
+           typedef struct host_manager_authorization_result_t {
+               IHS_HostInfo host;
+               uint64_t steam_id;
+          +    uint8_t secret_key[32];
+           } host_manager_authorization_result_t;
+           
+           typedef struct host_manager_streaming_result_t {
+          @@ -71,6 +79,70 @@
+                   .success = client_streaming_success,
+                   .failed = client_streaming_failed,
+           };
+          +
+          +/* Each Steam host negotiates its own 32-byte key. Never log the key. */
+          +static char *host_key_path(uint64_t device_id, uint64_t host_id) {
+          +    char *dir = SDL_GetPrefPath("mariotaku", "ihsplay");
+          +    if (!dir) return NULL;
+          +    size_t len = SDL_strlen(dir) + 80;
+          +    char *path = SDL_malloc(len);
+          +    if (path) {
+          +        SDL_snprintf(path, len, "%spair-%016llx-%016llx.key", dir,
+          +                     (unsigned long long) device_id, (unsigned long long) host_id);
+          +    }
+          +    SDL_free(dir);
+          +    return path;
+          +}
+          +
+          +static bool host_key_load(uint64_t device_id, uint64_t host_id, uint8_t key[32]) {
+          +    char *path = host_key_path(device_id, host_id);
+          +    if (!path) return false;
+          +    FILE *file = fopen(path, "rb");
+          +    SDL_free(path);
+          +    if (!file) return false;
+          +    bool ok = fread(key, 1, 32, file) == 32 && fgetc(file) == EOF && !ferror(file);
+          +    fclose(file);
+          +    return ok;
+          +}
+          +
+          +static bool host_key_save(uint64_t device_id, uint64_t host_id, const uint8_t key[32]) {
+          +    char *path = host_key_path(device_id, host_id);
+          +    if (!path) return false;
+          +    size_t len = SDL_strlen(path) + 12;
+          +    char *temp = SDL_malloc(len);
+          +    if (!temp) {
+          +        SDL_free(path);
+          +        return false;
+          +    }
+          +    SDL_snprintf(temp, len, "%s.XXXXXX", path);
+          +    int fd = mkstemp(temp); /* POSIX: create a private file (0600). */
+          +    bool ok = false;
+          +    if (fd >= 0) {
+          +        FILE *file = fdopen(fd, "wb");
+          +        if (file) {
+          +            ok = fwrite(key, 1, 32, file) == 32;
+          +            if (fclose(file) != 0) ok = false;
+          +        } else {
+          +            close(fd);
+          +        }
+          +        if (ok) ok = rename(temp, path) == 0;
+          +        if (!ok) unlink(temp);
+          +    }
+          +    SDL_free(temp);
+          +    SDL_free(path);
+          +    return ok;
+          +}
+          +
+          +static void host_key_select(host_manager_t *manager, const IHS_HostInfo *host) {
+          +    uint8_t key[32];
+          +    if (manager->has_recent_key && manager->recent_host_id == host->clientId) {
+          +        SDL_memcpy(key, manager->recent_key, sizeof(key));
+          +    } else if (!host_key_load(manager->app->client_info.config.deviceId, host->clientId, key)) {
+          +        SDL_memcpy(key, manager->app->client_info.config.secretKey, sizeof(key));
+          +    }
+          +    IHS_ClientSetSecretKey(manager->client, key);
+          +    SDL_memset(key, 0, sizeof(key));
+          +}
+           
+           host_manager_t *host_manager_create(app_t *app) {
+               host_manager_t *manager = SDL_calloc(1, sizeof(host_manager_t));
+          @@ -91,6 +163,7 @@
+               IHS_ClientDestroy(manager->client);
+               listeners_list_destroy(manager->listeners);
+               array_list_destroy(manager->hosts);
+          +    SDL_memset(manager->recent_key, 0, sizeof(manager->recent_key));
+               SDL_free(manager);
+           }
+           
+          @@ -107,6 +180,7 @@
+           }
+           
+           void host_manager_session_request(host_manager_t *manager, const IHS_HostInfo *host) {
+          +    host_key_select(manager, host);
+               IHS_StreamingRequest request = {
+                       .audioChannelCount = 2,
+                       .streamingEnable.audio = true,
+          @@ -144,11 +218,11 @@
+           
+           static void client_authorization_success(IHS_Client *client, const IHS_HostInfo *host, uint64_t steamId,
+                                                    void *context) {
+          -    (void) client;
+               host_manager_t *manager = context;
+               host_manager_authorization_result_t *result = SDL_calloc(1, sizeof(host_manager_authorization_result_t));
+               result->host = *host;
+               result->steam_id = steamId;
+          +    IHS_ClientGetSecretKey(client, result->secret_key);
+               app_run_on_main(manager->app, client_authorization_success_main, result);
+           }
+           
+          @@ -245,6 +319,13 @@
+           static void client_authorization_success_main(app_t *app, void *data) {
+               host_manager_t *manager = app->host_manager;
+               host_manager_authorization_result_t *result = data;
+          +    manager->recent_host_id = result->host.clientId;
+          +    manager->has_recent_key = true;
+          +    SDL_memcpy(manager->recent_key, result->secret_key, sizeof(manager->recent_key));
+          +    if (!host_key_save(app->client_info.config.deviceId, result->host.clientId, result->secret_key)) {
+          +        commons_log_warn("Client", "Could not save pairing key; pairing may be needed after restart");
+          +    }
+          +    SDL_memset(result->secret_key, 0, sizeof(result->secret_key));
+               listeners_list_notify(manager->listeners, host_manager_listener_t, authorized, &result->host,
+                                     result->steam_id);
+               SDL_free(result);
+          PATCH
+          git apply --ignore-space-change --check /tmp/ihsplay-host.patch
+          git apply --ignore-space-change /tmp/ihsplay-host.patch
+      - name: Download ares-cli-rs
+        uses: robinraju/release-downloader@v1.9
+        with:
+          repository: webosbrew/ares-cli-rs
+          latest: true
+          fileName: ares-package_*.deb
+          out-file-path: temp
+      - name: Download Homebrew Toolbox
+        uses: robinraju/release-downloader@v1.9
+        with:
+          repository: webosbrew/dev-toolbox-cli
+          latest: true
+          fileName: webosbrew-toolbox-*.deb
+          out-file-path: temp
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ./temp/*.deb
+      - name: Download webOS NDK
+        uses: robinraju/release-downloader@v1.9
+        with:
+          repository: openlgtv/buildroot-nc4
+          latest: true
+          fileName: arm-webos-linux-gnueabi_sdk-buildroot.tar.gz
+          out-file-path: /tmp
+      - name: Preparar webOS NDK
+        working-directory: /tmp
+        run: |
+          tar xzf arm-webos-linux-gnueabi_sdk-buildroot.tar.gz
+          ./arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh
+      - name: Compilar IPK
+        env:
+          TOOLCHAIN_FILE: /tmp/arm-webos-linux-gnueabi_sdk-buildroot/usr/share/buildroot/toolchainfile.cmake
+        run: |
+          export PATH="/usr/bin:$PATH"
+          bash ./tools/webos/easy_build.sh -DCMAKE_BUILD_TYPE=Release
+      - name: Disponibilizar IPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: IHSplay-corrigido-webOS
+          path: dist/*.ipk
+          if-no-files-found: error
